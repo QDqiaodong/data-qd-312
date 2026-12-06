@@ -9,6 +9,7 @@ transportation flow solved with compact integer arrays so the 256-source /
 4096-boundary scale stays inside a 96 MiB address space.
 """
 import json
+import os
 import sqlite3
 import sys
 import heapq
@@ -642,4 +643,443 @@ class Window:
         with self._collector._db(write=True) as db:
             db.execute('INSERT OR REPLACE INTO published VALUES (1,?)', (body,))
         return result
+
+
+# ---------------------------------------------------------------------------
+# Rollup: hand sealed minutes from a collector to a separate receiver database
+# ---------------------------------------------------------------------------
+
+MAX_ROLLUP_SOURCES = 16
+MAX_ROLLUP_BOUNDS = 16
+MAX_BATCH_LIMIT = 256
+MAX_SEQ = 65535
+SEAL_NEXT_LIMIT = 65536
+MINUTE_SPAN = 4096
+
+REASON_SERIES_CONFLICT = 'series_conflict'
+REASON_ACCEPTED = 'accepted'
+REASON_DUPLICATE = 'duplicate'
+REASON_BATCH_CONFLICT = 'batch_conflict'
+REASON_RETIRED = 'retired'
+REASON_FULL = 'full'
+REASON_BATCH_ORDER = 'batch_order'
+REASON_SEAL_PENDING = 'seal_pending'
+REASON_SEAL_CONFLICT = 'seal_conflict'
+
+
+class Rollup:
+    """Seal per-source minute batches and deliver their sums to a receiver DB.
+
+    One immutable configuration (collector path, source set, agreed bounds,
+    window start and per-source cache quota) identifies a series in both SQLite
+    files.  ``submit`` caches batches; ``seal`` records declarations; ``pump``
+    atomically appends a consecutive safe prefix to the receiver and only then
+    reclaims the delivered batches; ``read`` sees the committed prefix.
+    """
+
+    def __init__(self, collector, receiver_path, sources, bounds, start, *,
+                 batch_limit=256):
+        if not isinstance(collector, Collector):
+            raise ValueError('collector must be a Collector')
+        try:
+            receiver_text = os.fspath(receiver_path)
+        except TypeError:
+            raise ValueError('receiver_path must be a filesystem path')
+        if not isinstance(receiver_text, str):
+            raise ValueError('receiver_path must be a text path')
+        self._collector = collector
+        self._collector_path = os.path.realpath(os.fspath(collector.path))
+        self._receiver_path = os.path.realpath(receiver_text)
+        if self._receiver_path == self._collector_path:
+            raise ValueError('receiver_path must be a different SQLite file')
+
+        if isinstance(sources, (str, bytes)):
+            raise ValueError('sources must be an iterable of 1..16 distinct names')
+        try:
+            names = tuple(sources)
+        except TypeError:
+            raise ValueError('sources must be an iterable of 1..16 distinct names')
+        if not 1 <= len(names) <= MAX_ROLLUP_SOURCES:
+            raise ValueError(f'sources must contain 1..{MAX_ROLLUP_SOURCES} names')
+        seen = set()
+        for name in names:
+            if not isinstance(name, str) or not 1 <= len(name) <= 128:
+                raise ValueError('source names must be strings of length 1..128')
+            if name in seen:
+                raise ValueError('source names must be distinct (case-sensitive)')
+            seen.add(name)
+        self._sources = names
+
+        if isinstance(bounds, (str, bytes)):
+            raise ValueError('bounds must be a tuple of 1..16 Histogram boundaries')
+        try:
+            bound_tuple = tuple(bounds)
+        except TypeError:
+            raise ValueError('bounds must be a tuple of 1..16 Histogram boundaries')
+        if not 1 <= len(bound_tuple) <= MAX_ROLLUP_BOUNDS:
+            raise ValueError(f'bounds must contain 1..{MAX_ROLLUP_BOUNDS} boundaries')
+        Histogram(bound_tuple, (0,) * (len(bound_tuple) + 1))
+        self._bounds = bound_tuple
+
+        if type(start) is not int or not 0 <= start <= 2 ** 63 - MINUTE_SPAN:
+            raise ValueError('start must be a non-boolean int in [0, 2**63-4096]')
+        self._start = start
+        self._end = start + MINUTE_SPAN - 1
+
+        if type(batch_limit) is not int or not 1 <= batch_limit <= MAX_BATCH_LIMIT:
+            raise ValueError(f'batch_limit must be a non-boolean int in [1, {MAX_BATCH_LIMIT}]')
+        self._batch_limit = batch_limit
+
+        self._config_body = json.dumps({
+            'collector': self._collector_path,
+            'receiver': self._receiver_path,
+            'sources': sorted(names),
+            'bounds': list(bound_tuple),
+            'start': start,
+            'batch_limit': batch_limit,
+        }, separators=(',', ':'), sort_keys=True)
+
+        self._initialise()
+
+    # -- SQLite plumbing -----------------------------------------------------
+
+    @staticmethod
+    @contextmanager
+    def _connect(path, write):
+        conn = sqlite3.connect(path, timeout=10, isolation_level=None)
+        try:
+            conn.execute('PRAGMA busy_timeout=10000')
+            conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            try:
+                yield conn
+            except BaseException:
+                try:
+                    conn.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
+            else:
+                try:
+                    conn.execute('COMMIT')
+                except BaseException:
+                    try:
+                        conn.execute('ROLLBACK')
+                    except sqlite3.Error:
+                        pass
+                    raise
+        finally:
+            conn.close()
+
+    def _collector_db(self, write=False):
+        return self._connect(self._collector_path, write)
+
+    def _receiver_db(self, write=False):
+        return self._connect(self._receiver_path, write)
+
+    def _initialise(self):
+        # Validate both series configs before mutating source state, so a
+        # conflicting reopen leaves every existing series untouched.
+        with self._collector_db(write=True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS rollup_config '
+                       '(id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL)')
+            row = db.execute('SELECT config FROM rollup_config WHERE id=1').fetchone()
+            if row is not None and row[0] != self._config_body:
+                raise Incompatible('receiver/collector series configuration differs',
+                                   reason=REASON_SERIES_CONFLICT)
+            self._collector_config_needed = row is None
+
+        with self._receiver_db(write=True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS rollup_config '
+                       '(id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL)')
+            row = db.execute('SELECT config FROM rollup_config WHERE id=1').fetchone()
+            if row is not None and row[0] != self._config_body:
+                raise Incompatible('receiver series configuration differs',
+                                   reason=REASON_SERIES_CONFLICT)
+
+        with self._collector_db(write=True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS rollup_sources ('
+                       'source TEXT PRIMARY KEY, base INTEGER NOT NULL, '
+                       'seal_through INTEGER NOT NULL, seal_next INTEGER NOT NULL, '
+                       'safe_through INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS rollup_batches ('
+                       'source TEXT NOT NULL, seq INTEGER NOT NULL, '
+                       'minute INTEGER NOT NULL, body TEXT NOT NULL, '
+                       'retired INTEGER NOT NULL DEFAULT 0, '
+                       'PRIMARY KEY(source, seq))')
+            for name in self._sources:
+                db.execute('INSERT OR IGNORE INTO rollup_sources '
+                           'VALUES (?,?,?,?,?)',
+                           (name, 0, self._start - 1, 0, self._start - 1))
+            if self._collector_config_needed:
+                config_row = db.execute(
+                    'SELECT config FROM rollup_config WHERE id=1').fetchone()
+                if config_row is None:
+                    db.execute('INSERT INTO rollup_config VALUES (1,?)',
+                               (self._config_body,))
+                elif config_row[0] != self._config_body:
+                    raise Incompatible('collector series configuration differs',
+                                       reason=REASON_SERIES_CONFLICT)
+
+        with self._receiver_db(write=True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS rollup_out '
+                       '(minute INTEGER PRIMARY KEY, body TEXT NOT NULL)')
+            config_row = db.execute(
+                'SELECT config FROM rollup_config WHERE id=1').fetchone()
+            if config_row is None:
+                db.execute('INSERT INTO rollup_config VALUES (1,?)',
+                           (self._config_body,))
+            elif config_row[0] != self._config_body:
+                raise Incompatible('receiver series configuration differs',
+                                   reason=REASON_SERIES_CONFLICT)
+        self._collector_config_needed = False
+
+    # -- small helpers -------------------------------------------------------
+
+    def _validate_source(self, source):
+        if not isinstance(source, str) or source not in self._sources:
+            raise ValueError('source must be one of the configured source names')
+
+    @staticmethod
+    def _require_int(value, low, high, label):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f'{label} must be a non-boolean int in [{low}, {high}]')
+
+    def _source_state(self, db, source):
+        row = db.execute(
+            'SELECT base, seal_through, seal_next, safe_through '
+            'FROM rollup_sources WHERE source=?', (source,)).fetchone()
+        if row is None:
+            raise Incompatible('source state is missing', reason=REASON_SERIES_CONFLICT)
+        return row
+
+    def _present_count(self, db, source, upto):
+        if upto <= 0:
+            return 0
+        return db.execute(
+            'SELECT COUNT(*) FROM rollup_batches WHERE source=? AND seq<?',
+            (source, upto)).fetchone()[0]
+
+    # -- submit --------------------------------------------------------------
+
+    def submit(self, source, seq, minute, histogram):
+        self._validate_source(source)
+        self._require_int(seq, 0, MAX_SEQ, 'seq')
+        self._require_int(minute, self._start, self._end, 'minute')
+        if not isinstance(histogram, Histogram):
+            raise ValueError('histogram must be a Histogram')
+        if histogram.bounds != self._bounds:
+            raise ValueError('batch histogram must use the agreed boundaries')
+        if sum(histogram.counts) > LIMIT:
+            raise ValueError('batch histogram total exceeds 2**63-1')
+        body = Collector._encode(histogram)
+
+        with self._collector_db(write=True) as db:
+            row = db.execute(
+                'SELECT minute, body, retired FROM rollup_batches '
+                'WHERE source=? AND seq=?', (source, seq)).fetchone()
+            if row is not None:
+                if row[2]:
+                    raise Incompatible('sequence is already retired',
+                                       reason=REASON_RETIRED)
+                if row[0] == minute and row[1] == body:
+                    return REASON_DUPLICATE
+                raise Incompatible('sequence is already used by another batch',
+                                   reason=REASON_BATCH_CONFLICT)
+
+            base, seal_through, seal_next, safe_through = self._source_state(db, source)
+            if not base <= seq < base + self._batch_limit:
+                raise Incompatible('source batch quota is exhausted',
+                                   reason=REASON_FULL)
+
+            if seq < seal_next:
+                if minute > seal_through:
+                    raise Incompatible('batch is later than its sealed seq range',
+                                       reason=REASON_SEAL_CONFLICT)
+            elif minute <= seal_through:
+                raise Incompatible('batch is earlier than its sealed seq range',
+                                   reason=REASON_SEAL_CONFLICT)
+
+            lower = db.execute(
+                'SELECT minute FROM rollup_batches WHERE source=? AND seq<? '
+                'ORDER BY seq DESC LIMIT 1', (source, seq)).fetchone()
+            if lower is not None and lower[0] > minute:
+                raise Incompatible('minute decreases with sequence order',
+                                   reason=REASON_BATCH_ORDER)
+            upper = db.execute(
+                'SELECT minute FROM rollup_batches WHERE source=? AND seq>? '
+                'ORDER BY seq ASC LIMIT 1', (source, seq)).fetchone()
+            if upper is not None and upper[0] < minute:
+                raise Incompatible('minute increases with sequence order',
+                                   reason=REASON_BATCH_ORDER)
+
+            db.execute('INSERT INTO rollup_batches (source, seq, minute, body, retired) '
+                       'VALUES (?,?,?,?,0)', (source, seq, minute, body))
+
+            if seal_next > 0 and safe_through < seal_through:
+                if self._present_count(db, source, seal_next) == seal_next:
+                    db.execute('UPDATE rollup_sources SET safe_through=? WHERE source=?',
+                               (seal_through, source))
+            return REASON_ACCEPTED
+
+    # -- seal ----------------------------------------------------------------
+
+    def seal(self, source, through, next_seq):
+        self._validate_source(source)
+        self._require_int(through, self._start - 1, self._end, 'through')
+        self._require_int(next_seq, 0, SEAL_NEXT_LIMIT, 'next_seq')
+
+        with self._collector_db(write=True) as db:
+            base, seal_through, seal_next, safe_through = self._source_state(db, source)
+
+            if through == seal_through and next_seq == seal_next:
+                return False
+
+            if next_seq > base + self._batch_limit:
+                raise Incompatible('seal exceeds the source batch quota',
+                                   reason=REASON_FULL)
+
+            if self._present_count(db, source, seal_next) != seal_next:
+                raise Incompatible('previous seal still misses batches',
+                                   reason=REASON_SEAL_PENDING)
+
+            if through <= seal_through or next_seq < seal_next:
+                raise Incompatible('seal does not move forward',
+                                   reason=REASON_SEAL_CONFLICT)
+
+            contradiction = db.execute(
+                'SELECT 1 FROM rollup_batches WHERE source=? AND '
+                '((seq < ? AND minute > ?) OR (seq >= ? AND minute <= ?)) LIMIT 1',
+                (source, next_seq, through, next_seq, through)).fetchone()
+            if contradiction is not None:
+                raise Incompatible('seal contradicts collected batches',
+                                   reason=REASON_SEAL_CONFLICT)
+
+            db.execute('UPDATE rollup_sources SET seal_through=?, seal_next=? '
+                       'WHERE source=?', (through, next_seq, source))
+            if self._present_count(db, source, next_seq) == next_seq:
+                if safe_through < through:
+                    db.execute('UPDATE rollup_sources SET safe_through=? WHERE source=?',
+                               (through, source))
+            return True
+
+    # -- delivery ------------------------------------------------------------
+
+    def _select(self, first, limit):
+        """Return up to ``limit`` consecutive deliverable minute histograms."""
+        if first > self._end:
+            return ()
+        with self._collector_db() as db:
+            safe = None
+            for name in self._sources:
+                row = db.execute(
+                    'SELECT safe_through FROM rollup_sources WHERE source=?',
+                    (name,)).fetchone()
+                if row is None:
+                    return ()
+                bound = row[0]
+                safe = bound if safe is None else min(safe, bound)
+            if safe is None or safe < first:
+                return ()
+            last = min(self._end, first + limit - 1, safe)
+            if last < first:
+                return ()
+            rows = db.execute(
+                'SELECT minute, body FROM rollup_batches '
+                'WHERE minute>=? AND minute<=? ORDER BY minute',
+                (first, last)).fetchall()
+
+        buckets = {}
+        for minute, body in rows:
+            counts = buckets.get(minute)
+            if counts is None:
+                counts = buckets[minute] = [0] * (len(self._bounds) + 1)
+            histogram = _load(body)
+            if histogram.bounds != self._bounds:
+                raise Incompatible('stored batch uses unexpected boundaries',
+                                   reason=REASON_SERIES_CONFLICT)
+            for index, count in enumerate(histogram.counts):
+                counts[index] += count
+        result = []
+        for minute in range(first, last + 1):
+            counts = buckets.get(minute, [0] * (len(self._bounds) + 1))
+            result.append((minute, Histogram(self._bounds, tuple(counts))))
+        return tuple(result)
+
+    def _retire_through(self, upto):
+        """Reclaim cached batches whose minutes the receiver already holds."""
+        if upto < self._start:
+            return
+        with self._collector_db(write=True) as db:
+            changed = db.execute(
+                'SELECT COUNT(*) FROM rollup_batches WHERE retired=0 AND minute<=?',
+                (upto,)).fetchone()[0]
+            if not changed:
+                return
+            db.execute('UPDATE rollup_batches SET retired=1 '
+                       'WHERE retired=0 AND minute<=?', (upto,))
+            for name in self._sources:
+                base, _through, _next, _safe = self._source_state(db, name)
+                while True:
+                    row = db.execute(
+                        'SELECT retired FROM rollup_batches WHERE source=? AND seq=?',
+                        (name, base)).fetchone()
+                    if row is None or not row[0]:
+                        break
+                    base += 1
+                db.execute('UPDATE rollup_sources SET base=? WHERE source=?',
+                           (base, name))
+
+    def _receiver_high_water(self):
+        with self._receiver_db() as db:
+            return db.execute('SELECT MAX(minute) FROM rollup_out').fetchone()[0]
+
+    def _receiver_write(self, limit):
+        """Atomically append one consecutive safe run; return it as a tuple."""
+        with self._receiver_db(write=True) as db:
+            high = db.execute('SELECT MAX(minute) FROM rollup_out').fetchone()[0]
+            first = self._start if high is None else high + 1
+            selected = self._select(first, limit)
+            if not selected:
+                return ()
+            for minute, histogram in selected:
+                body = Collector._encode(histogram)
+                db.execute('INSERT INTO rollup_out (minute, body) VALUES (?,?)',
+                           (minute, body))
+            return selected
+
+    def pump(self, limit, *, checkpoint=None):
+        self._require_int(limit, 1, 16, 'limit')
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError('checkpoint must be a callable receiving an event name')
+
+        high = self._receiver_high_water()
+        if high is not None:
+            self._retire_through(high)
+        first = self._start if high is None else high + 1
+        prepared = self._select(first, limit)
+        if not prepared:
+            return ()
+        if checkpoint is not None:
+            checkpoint('prepared')
+
+        written = self._receiver_write(limit)
+        if not written:
+            return ()
+        self._retire_through(written[-1][0])
+        if checkpoint is not None:
+            checkpoint('committed')
+        return written
+
+    def read(self, after, limit):
+        self._require_int(limit, 1, 16, 'limit')
+        if type(after) is not int:
+            raise ValueError('after must be a non-boolean integer minute')
+        if after != self._start - 1 and not self._start <= after <= self._end:
+            raise ValueError('after must be start-1 or a minute of this window')
+        with self._receiver_db() as db:
+            rows = db.execute(
+                'SELECT minute, body FROM rollup_out WHERE minute>? '
+                'ORDER BY minute LIMIT ?', (after, limit)).fetchall()
+        return tuple((minute, _load(body)) for minute, body in rows)
+
 

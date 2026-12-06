@@ -17,6 +17,7 @@ from array import array
 from collections import deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 100000))
 
@@ -1083,3 +1084,323 @@ class Rollup:
         return tuple((minute, _load(body)) for minute, body in rows)
 
 
+
+
+# ---------------------------------------------------------------------------
+# RouteReplay: assess delivered minute evidence and schedule a standby plan
+# ---------------------------------------------------------------------------
+
+REASON_NOT_DELIVERED = 'not_delivered'
+
+MAX_REPLAY_ROUTES = 8
+MAX_REPLAY_WIDTH = 64
+MAX_DWELL = 256
+MAX_SWITCH_COST = 1_000_000
+MAX_PPM = 1_000_000
+
+
+class RouteReplay:
+    """Replay already-delivered receiver minutes for 2..8 routes.
+
+    Every route is an independent :class:`Rollup`; the receiver database of
+    each route is read (never written, never asked for new data) to recover the
+    per-minute histograms.  ``bound`` must be a finite boundary common to every
+    route, so the samples strictly above it are exactly the receiver buckets
+    after it.  ``assess`` answers one minute; ``plan`` schedules the cheapest
+    eligible route for every minute of ``first..last``.  Both entry points read
+    the receiver at call time and never write to it.
+    """
+
+    def __init__(self, routes, bound, width, min_samples, max_ppm):
+        if not isinstance(routes, dict):
+            raise ValueError('routes must be a {route: Rollup} mapping')
+        if not 2 <= len(routes) <= MAX_REPLAY_ROUTES:
+            raise ValueError(f'routes must contain 2..{MAX_REPLAY_ROUTES} lines')
+        names = []
+        rollups = []
+        for name, rollup in routes.items():
+            if not isinstance(name, str) or not 1 <= len(name) <= 128:
+                raise ValueError('route names must be strings of length 1..128')
+            if not isinstance(rollup, Rollup):
+                raise ValueError('each route must map to a Rollup')
+            names.append(name)
+            rollups.append(rollup)
+        self._names = tuple(names)
+        self._rollups = tuple(rollups)
+        self._index = {name: i for i, name in enumerate(names)}
+
+        if type(bound) is not int or bound < 0:
+            raise ValueError('bound must be a non-boolean nonnegative integer')
+        positions = []
+        for rollup in self._rollups:
+            if bound not in rollup._bounds:
+                raise ValueError("bound must be one of every route's finite boundaries")
+            positions.append(rollup._bounds.index(bound))
+        self._bound = bound
+        self._positions = tuple(positions)
+
+        if type(width) is not int or not 1 <= width <= MAX_REPLAY_WIDTH:
+            raise ValueError(f'width must be a non-boolean int in [1, {MAX_REPLAY_WIDTH}]')
+        if type(min_samples) is not int or not 1 <= min_samples <= LIMIT:
+            raise ValueError(f'min_samples must be a non-boolean int in [1, 2**63-1]')
+        if type(max_ppm) is not int or not 0 <= max_ppm <= MAX_PPM:
+            raise ValueError(f'max_ppm must be a non-boolean int in [0, {MAX_PPM}]')
+        self._width = width
+        self._min_samples = min_samples
+        self._max_ppm = max_ppm
+
+        start = self._rollups[0]._start
+        end = self._rollups[0]._end
+        for rollup in self._rollups:
+            if rollup._start != start or rollup._end != end:
+                raise ValueError('every route must share the same monitoring period')
+        self._start = start
+        self._end = end
+
+    # -- read-only receiver access ------------------------------------------
+
+    @staticmethod
+    def _fetch(rollup, first, last):
+        uri = Path(rollup._receiver_path).as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db:
+            db.execute('PRAGMA busy_timeout=10000')
+            return db.execute(
+                'SELECT minute, body FROM rollup_out '
+                'WHERE minute>=? AND minute<=? ORDER BY minute',
+                (first, last),).fetchall()
+
+    def _read_minutes(self, first, last):
+        """Return, per route, ``(bad, total)`` prefix series over ``first..last``.
+
+        Each series is padded with a leading zero so index ``m - first + 1``
+        is the cumulative count through minute ``m``.  A missing minute raises
+        ``not_delivered`` before the series is returned.
+        """
+        per_route = []
+        for rollup, position in zip(self._rollups, self._positions):
+            bounds = rollup._bounds
+            # Padded with a leading zero: index ``m - first + 1`` is the
+            # cumulative sum through minute ``m``.
+            bad_series = [0] * (last - first + 2)
+            total_series = [0] * (last - first + 2)
+            rows = self._fetch(rollup, first, last)
+            by_minute = {}
+            for minute, body in rows:
+                histogram = _load(body)
+                if histogram.bounds != bounds:
+                    raise Incompatible('receiver series uses unexpected boundaries',
+                                       reason=REASON_SERIES_CONFLICT)
+                by_minute[minute] = (sum(histogram.counts[position + 1:]),
+                                     sum(histogram.counts))
+            for m in range(first, last + 1):
+                if m not in by_minute:
+                    raise Incompatible('a required minute was not delivered',
+                                       reason=REASON_NOT_DELIVERED)
+            bad_run = 0
+            total_run = 0
+            for index, m in enumerate(range(first, last + 1), start=1):
+                bad, total = by_minute[m]
+                bad_run += bad
+                total_run += total
+                bad_series[index] = bad_run
+                total_series[index] = total_run
+            per_route.append((bad_series, total_series))
+        return per_route
+
+    # -- assessment ----------------------------------------------------------
+
+    def assess(self, minute):
+        """Return ``{route: (bad, total, ppm, eligible)}`` for ``minute``."""
+        if type(minute) is not int:
+            raise ValueError('minute must be a non-boolean integer')
+        first = minute - self._width + 1
+        if not self._start <= minute <= self._end or first < self._start:
+            raise ValueError('minute must lie in the period with enough prior minutes')
+
+        per_route = self._read_minutes(first, minute)
+
+        result = {}
+        span = minute - first + 1  # cumulative index of the queried minute
+        for name, (bad_series, total_series) in zip(self._names, per_route):
+            bad = bad_series[span]
+            total = total_series[span]
+            current_bad = bad_series[span] - bad_series[span - 1]
+            current_total = total_series[span] - total_series[span - 1]
+            ppm = 0 if current_total == 0 else (
+                current_bad * MAX_PPM + current_total - 1) // current_total
+            eligible = (total >= self._min_samples
+                        and bad * MAX_PPM <= total * self._max_ppm)
+            result[name] = (bad, total, ppm, eligible)
+        return result
+
+    # -- planning ------------------------------------------------------------
+
+    def plan(self, first, last, initial, dwell, switches):
+        """Cheapest eligible route for every minute of ``first..last``.
+
+        Returns ``(cost, changes, legs)``; ``cost`` counts the summed per-minute
+        ppm plus switch costs, ``changes`` the number of route switches, and
+        ``legs`` a tuple of inclusive ``(start, end, route)`` segments.  A route
+        is only usable when its :meth:`assess` window is complete and eligible.
+        """
+        if type(first) is not int or type(last) is not int:
+            raise ValueError('first and last must be non-boolean integers')
+        if not self._start <= first <= last <= self._end:
+            raise ValueError('first..last must be an increasing range in the period')
+        if first - self._width + 1 < self._start:
+            raise ValueError('first must have enough prior minutes in the period')
+        if not isinstance(initial, str) or initial not in self._index:
+            raise ValueError('initial must name one of the routes')
+        if not isinstance(dwell, dict):
+            raise ValueError('dwell must be a {route: minutes} mapping')
+        if set(dwell) != set(self._names):
+            raise ValueError('dwell must cover exactly the route names')
+        dwell_steps = []
+        for name in self._names:
+            value = dwell[name]
+            if type(value) is not int or not 1 <= value <= MAX_DWELL:
+                raise ValueError(f'dwell must be a non-boolean int in [1, {MAX_DWELL}]')
+            dwell_steps.append(value)
+        if not isinstance(switches, dict):
+            raise ValueError('switches must be a {(from, to): cost} mapping')
+        edge_cost = [[None] * len(self._names) for _ in self._names]
+        for key, value in switches.items():
+            if not isinstance(key, tuple) or len(key) != 2:
+                raise ValueError('switch keys must be (from_route, to_route) pairs')
+            source, target = key
+            if source not in self._index or target not in self._index:
+                raise ValueError('switch endpoints must name configured routes')
+            if source == target:
+                raise ValueError('switch endpoints must differ')
+            if type(value) is not int or not 0 <= value <= MAX_SWITCH_COST:
+                raise ValueError(f'switch costs must be non-boolean ints in '
+                                 f'[0, {MAX_SWITCH_COST}]')
+            edge_cost[self._index[source]][self._index[target]] = value
+
+        # Every required minute must be delivered for every route before the
+        # planner may commit to any assignment.
+        required_first = first - self._width + 1
+        per_route = self._read_minutes(required_first, last)
+
+        n_minutes = last - first + 1
+        n_routes = len(self._names)
+        # ``minute_cost[k][r]`` is the per-minute ppm or ``None`` if ineligible.
+        minute_cost = [[None] * n_routes for _ in range(n_minutes)]
+        for route_index, (bad_series, total_series) in enumerate(per_route):
+            offset_first = first - required_first + 1
+            for k in range(n_minutes):
+                end = k + offset_first
+                bad = bad_series[end] - bad_series[end - self._width]
+                total = total_series[end] - total_series[end - self._width]
+                if (total >= self._min_samples
+                        and bad * MAX_PPM <= total * self._max_ppm):
+                    current_total = total_series[end] - total_series[end - 1]
+                    current_bad = bad_series[end] - bad_series[end - 1]
+                    if current_total:
+                        minute_cost[k][route_index] = (
+                            (current_bad * MAX_PPM + current_total - 1)
+                            // current_total)
+                    else:
+                        minute_cost[k][route_index] = 0
+
+        initial_index = self._index[initial]
+        returned = _interval_plan(
+            minute_cost, dwell_steps, edge_cost, initial_index)
+        if returned is None:
+            return None
+        cost, changes, legs = returned
+        absolute = tuple((start + first, end + first, self._names[route])
+                         for start, end, route in legs)
+        return cost, changes, absolute
+
+
+def _interval_plan(minute_cost, dwell_steps, edge_cost, initial_index):
+    """Exact min-(cost, switches) cover of every minute by eligible legs.
+
+    ``minute_cost[k][r]`` is the per-minute ppm of route ``r`` at minute ``k``
+    (relative to the planning range) or ``None`` when that route is ineligible.
+    A leg is a maximal contiguous run of one route; a switch sits on the
+    boundary between two adjacent legs.  Every leg entered through a switch
+    must serve at least that route's dwell, including the leg still running at
+    the final minute.  The leg before minute 0 is ``initial_index`` and counts
+    as already held, so the first minute may hand over freely.
+
+    State ``(route, run)`` describes an active leg: ``run == 0`` means its dwell
+    is satisfied and a switch may leave it; ``run >= 1`` counts minutes served
+    while the dwell is still outstanding.
+
+    Returns ``None`` when no legal cover exists, else ``(cost, switches, legs)``
+    with inclusive ``(start, end, route_index)`` triples relative to the range.
+    """
+    n_minutes = len(minute_cost)
+    n_routes = len(edge_cost)
+    if n_minutes == 0:
+        return 0, 0, ()
+
+    # ``current`` maps (route, run) -> (cost, switches, leg_start, past_leg);
+    # ``leg_start`` is None only for the virtual leg before minute 0, whose
+    # ``past_leg`` chain is empty.  ``past_leg`` is (start, route, previous).
+    initial = {(initial_index, 0): (0, 0, None, None)}
+    switch_costs = [
+        [edge_cost[route][target] if target != route else None
+         for target in range(n_routes)]
+        for route in range(n_routes)
+    ]
+
+    for minute, costs in enumerate(minute_cost):
+        following = {}
+        for (route, run), (cost, switches, start, past) in initial.items():
+            value = costs[route]
+            if value is not None:
+                if run:
+                    stepped = run + 1
+                    next_run = 0 if stepped >= dwell_steps[route] else stepped
+                else:
+                    next_run = 0
+                key = (route, next_run)
+                held = following.get(key)
+                if held is None or (cost + value, switches) < (held[0], held[1]):
+                    following[key] = (cost + value, switches,
+                                      minute if start is None else start, past)
+            if run:
+                continue  # dwelling: no hand-over yet
+            # Dwell satisfied (or virtual initial): switch out of ``route``.
+            outgoing = switch_costs[route]
+            for target in range(n_routes):
+                edge = outgoing[target]
+                if edge is None:
+                    continue
+                value = costs[target]
+                if value is None:
+                    continue
+                target_run = 0 if dwell_steps[target] <= 1 else 1
+                key = (target, target_run)
+                entry = cost + value + edge
+                past_leg = None if start is None else (start, route, past)
+                held = following.get(key)
+                if held is None or (entry, switches + 1) < (held[0], held[1]):
+                    following[key] = (entry, switches + 1, minute, past_leg)
+        initial = following
+
+    winner = None
+    for (route, run), value in initial.items():
+        if run:
+            continue
+        if winner is None or (value[0], value[1]) < (winner[1][0], winner[1][1]):
+            winner = (route, value)
+    if winner is None:
+        return None
+
+    route, (cost, switches, start, past) = winner
+    if start is None:
+        # The whole range stays on the initial route, whose leg began before
+        # minute 0; clip it to the range.
+        start = 0
+    legs = [(start, n_minutes - 1, route)]
+    while past is not None:
+        past_start, past_route, link = past
+        legs.append((past_start, start - 1, past_route))
+        start = past_start
+        past = link
+    legs.sort()
+    return cost, switches, tuple(legs)

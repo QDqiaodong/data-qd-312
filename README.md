@@ -47,6 +47,14 @@ except Incompatible as exc:
 
 `Window.publish(cohort, bounds)` accepts 1–8 strictly increasing boundaries taken from `pooled.bounds` (the output includes the overflow bucket). It returns the cohort `Histogram` only when every output bucket count is identical across all compatible allocations; otherwise it raises `Incompatible(reason='ambiguous')` and leaves the previous active result untouched. A successful window publish atomically replaces the same `published` row used by the legacy `Collector.publish`; the last successful commit wins and is visible after reopening the database.
 
+## Replay delivered minutes for a standby plan
+
+`RouteReplay(routes, bound, width, min_samples, max_ppm)` rehearses a switch using each route's already-delivered minutes. `routes` is a case-sensitive `{name: Rollup}` mapping of 2–8 routes whose receiver series share one monitoring period; `bound` must be a finite boundary present in **every** route (so samples strictly above it are exactly the stored buckets after it); `width` is 1–64 minutes, `min_samples` a positive `2**63-1`-capped integer, and `max_ppm` 0–1,000,000. Replay is read-only: it opens every receiver database with `mode=ro` and never asks a route for fresh data, writes nothing, and leaves the legacy `Rollup.read` pagination intact.
+
+`assess(minute)` returns `{route: (bad, total, ppm, eligible)}`. `bad`/`total` count samples strictly above `bound` over the most recent `width` delivered minutes ending at `minute`; eligibility needs `total >= min_samples` and `bad*1_000_000 <= total*max_ppm`. `ppm` is the current minute's exceedance rate rounded up to millionths (0 for an empty minute). The minute must lie in the period with enough in-period minutes before it, and every minute of the window must be delivered, otherwise `Incompatible(reason='not_delivered')` is raised.
+
+`plan(first, last, initial, dwell, switches)` covers the inclusive range `first..last` with one eligible route per minute. `initial` names the route serving before `first` and counts as already held, so the first minute may hand over freely. `dwell` maps every route to 1–256 minutes: a route entered through a switch must serve its full dwell, and the same rule applies to the last leg at the interval end. `switches` maps directed `(from, to)` pairs to 0–1,000,000 switch costs; unlisted pairs cannot be used. The plan first minimises the summed per-minute `ppm` plus switch costs, then the number of switches, returning `(cost, changes, legs)` with `legs` as inclusive `(start, end, route)` tuples whose adjacent routes differ. If any minute used as evidence is undelivered it raises `not_delivered`; complete evidence with no legal cover returns `None`. Both entry points read the evidence as it stands at call time.
+
 ## Run locally
 
 Python 3.9+ and the standard library. The sample merges two synthetic latency distributions, then checks that an incompatible request leaves the previous publication active.
